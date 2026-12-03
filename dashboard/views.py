@@ -168,6 +168,10 @@ SUBJECT_BOOKS = {
 }
 
 
+# The two book suggestions are a small extra on the dashboard: they may never hold the rest of it up.
+DASHBOARD_BOOK_WAIT = 2.5
+
+
 def _recommendations(user, pending_subjects):
     """Two book suggestions from what the student is actually working on (rotates daily)."""
     from collections import Counter
@@ -178,10 +182,10 @@ def _recommendations(user, pending_subjects):
     mapped = SUBJECT_BOOKS.get(subject, "") if subject else ""
     try:
         if mapped:
-            books = library.search_books(mapped, 1)["books"]
+            books = library.search_books(mapped, 1, wait=DASHBOARD_BOOK_WAIT)["books"]
             picked = bool(books)
         if not books:
-            books = library.search_books("", 1)["books"]
+            books = library.search_books("", 1, wait=DASHBOARD_BOOK_WAIT)["books"]
     except library.LibraryError:
         logging.getLogger(__name__).warning("dashboard book recommendations unavailable", exc_info=True)
         books = library.curated_books(mapped) if mapped else []
@@ -665,7 +669,8 @@ def books(request):
         data = library.search_books(search, page)
         if recommended and not data["books"]:
             data, recommended = library.search_books("", 1), False
-        ctx.update(books=data["books"], has_next=data["has_next"], recommended=recommended)
+        ctx.update(books=data["books"], has_next=data["has_next"], recommended=recommended,
+                   fallback=data.get("fallback", False))
     except library.LibraryError:
         logging.getLogger(__name__).warning("book catalog unavailable", exc_info=True)
         ctx["error"] = "The free book library did not respond. Please try again in a moment."

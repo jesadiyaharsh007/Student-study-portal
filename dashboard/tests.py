@@ -485,6 +485,9 @@ License text that must never reach the reader.
 
 class LibraryTests(TestCase):
     def setUp(self):
+        from . import library
+        library.reset_state()                      # no cached searches or remembered outages from other tests
+        self.addCleanup(library.reset_state)
         self.user = User.objects.create_user('reader', 'reader@example.com', 'Reader-pass-123')
         self.client.login(username='reader', password='Reader-pass-123')
 
@@ -552,7 +555,6 @@ class LibraryTests(TestCase):
     def test_books_search_falls_back_to_openlibrary_on_gutenberg_503(self):
         from unittest import mock
         from . import library
-        library._cache.clear()
         gutenberg_503 = mock.Mock(status_code=503, headers={'Retry-After': '21600'}, content=b'')
         gutenberg_503.raise_for_status.side_effect = __import__('requests').HTTPError('503')
         ol_ok = mock.Mock(status_code=200)
@@ -566,7 +568,117 @@ class LibraryTests(TestCase):
         self.assertEqual(len(res['books']), 1)
         self.assertEqual(res['books'][0]['id'], 1342)
         self.assertIn('covers.openlibrary.org/b/id/123-M.jpg', res['books'][0]['cover'])
-        library._cache.clear()
+
+    # ---- staying fast when the sources are down (gutenberg.org answered "503, Retry-After: 21600" for hours) ----
+    def test_a_retry_after_header_never_makes_a_request_sleep(self):
+        import http.server
+        import threading
+        import time
+        from . import library
+
+        class Maintenance(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(503)
+                self.send_header('Retry-After', '30')
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Maintenance)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        started = time.monotonic()
+        r = library._session.get(f'http://127.0.0.1:{server.server_port}/ebooks/search.opds/', timeout=5)
+        self.assertEqual(r.status_code, 503)
+        self.assertLess(time.monotonic() - started, 3)   # with urllib3's default retry this sleeps 30s
+
+    def test_a_slow_catalog_gives_the_built_in_shelf_in_time(self):
+        import threading
+        import time
+        from unittest import mock
+        from . import library
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def hangs(*args):
+            release.wait(10)
+            raise library.LibraryError('too slow')
+
+        with mock.patch.object(library, '_lookup', side_effect=hangs):
+            started = time.monotonic()
+            res = library.search_books('', 1, wait=0.3)
+            took = time.monotonic() - started
+        self.assertLess(took, 1.5)
+        self.assertTrue(res['fallback'])
+        self.assertIn(1342, [b['id'] for b in res['books']])
+
+    def test_a_failed_source_is_left_alone_for_a_while(self):
+        import requests
+        from unittest import mock
+        from . import library
+        with mock.patch.object(library._session, 'get', side_effect=requests.ConnectionError('down')) as get:
+            first = library.search_books('', 1)
+            second = library.search_books('history', 1)
+        self.assertTrue(first['fallback'])
+        self.assertTrue(second['fallback'])
+        self.assertEqual(get.call_count, 2)                # Gutenberg and Open Library once each, then nobody
+
+    def test_reader_goes_straight_to_the_mirror_while_gutenberg_is_down(self):
+        from unittest import mock
+        from . import library
+        library._mark_down('gutenberg', 60)
+        ok = mock.Mock(status_code=200)
+        ok.raw.read.return_value = b'Title: Pride and Prejudice\n\nIt is a truth universally acknowledged.'
+        with mock.patch.object(library._session, 'get', return_value=ok) as get:
+            library._fetch_text(1342)
+        self.assertTrue(get.call_args.args[0].startswith(library.GUTENBERG_MIRROR))
+        self.assertEqual(get.call_count, 1)
+
+    def test_dashboard_does_not_wait_long_for_book_suggestions(self):
+        import threading
+        import time
+        from datetime import timedelta
+        from unittest import mock
+        from django.utils import timezone
+        from . import library, views
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def hangs(*args):
+            release.wait(10)
+            raise library.LibraryError('too slow')
+
+        Homework.objects.create(user=self.user, subject='Python', title='Loops', description='x',
+                                due=timezone.now() + timedelta(days=2))
+        with mock.patch.object(library, '_lookup', side_effect=hangs), \
+                mock.patch.object(views, 'DASHBOARD_BOOK_WAIT', 0.3):
+            started = time.monotonic()
+            res = self.client.get(reverse('profile') + '?_part=1')
+            took = time.monotonic() - started
+        self.assertEqual(res.status_code, 200)
+        self.assertLess(took, 2)
+        self.assertContains(res, 'Overall progress')
+        self.assertContains(res, 'gutenberg.pglaf.org')    # suggestions came from the built-in shelf
+
+    def test_books_page_says_when_it_shows_the_built_in_shelf(self):
+        from unittest import mock
+        from . import library
+        shelf = {'books': library.curated_books(''), 'has_next': False, 'fallback': True}
+        with mock.patch('dashboard.library.search_books', return_value=shelf):
+            res = self.client.get(reverse('books') + '?_part=1')
+        self.assertContains(res, 'not answering right now')
+        self.assertContains(res, 'Pride and Prejudice')
+
+    def test_built_in_shelf_covers_every_topic(self):
+        from . import library
+        ids = [row[0] for row in library._CURATED_CATALOG]
+        self.assertEqual(len(ids), len(set(ids)))
+        for _key, label, term in library.TOPICS:
+            self.assertTrue(library.curated_books(term), f'no built-in book for the {label} chip')
+        self.assertTrue(library.curated_books('programming'))   # Java, Python, C... homework
 
     def test_profile_part_survives_book_catalog_failure(self):
         from unittest import mock

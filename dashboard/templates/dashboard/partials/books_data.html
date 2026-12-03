@@ -6,7 +6,8 @@
   <button class="btn btn-ink no-ico" type="button" data-retry>Try again</button>
 </div>
 {% elif books %}
-{% if recommended and subject %}<p class="lib-reco">{% icon "sparkles" "ic-sm" %}Picked for your {{ subject }} homework</p>{% endif %}
+{% if fallback %}<p class="lib-reco">{% icon "alert" "ic-sm" %}The free book catalog is not answering right now, so here are classics you can still read.</p>
+{% elif recommended and subject %}<p class="lib-reco">{% icon "sparkles" "ic-sm" %}Picked for your {{ subject }} homework</p>{% endif %}
 <div class="lib-grid">
   {% for b in books %}
   <a class="lib-card" style="--i:{{ forloop.counter0 }}" href="{% url 'book-read' b.id %}?t={{ b.title|urlencode }}&amp;a={{ b.authors|urlencode }}">
